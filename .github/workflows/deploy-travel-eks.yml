@@ -102,8 +102,24 @@ jobs:
           SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
           DUFFEL_ACCESS_TOKEN: ${{ secrets.DUFFEL_ACCESS_TOKEN }}
           LANGGRAPH_POSTGRES_URI: ${{ secrets.LANGGRAPH_POSTGRES_URI }}
+          CHAINLIT_DATABASE_URL: ${{ secrets.CHAINLIT_DATABASE_URL }}
+          CHAINLIT_AUTH_SECRET: ${{ secrets.CHAINLIT_AUTH_SECRET }}
+          CHAINLIT_USERS_JSON: ${{ secrets.CHAINLIT_USERS_JSON }}
         run: |
           set -euo pipefail
+
+          if [ -z "${CHAINLIT_DATABASE_URL}" ]; then
+            echo "GitHub Actions secret CHAINLIT_DATABASE_URL is required" >&2
+            exit 1
+          fi
+          if [ -z "${CHAINLIT_AUTH_SECRET}" ]; then
+            echo "GitHub Actions secret CHAINLIT_AUTH_SECRET is required" >&2
+            exit 1
+          fi
+          if [ -z "${CHAINLIT_USERS_JSON}" ]; then
+            echo "GitHub Actions secret CHAINLIT_USERS_JSON is required" >&2
+            exit 1
+          fi
 
           kubectl create secret generic travel-agent-secrets \
             --namespace "${NAMESPACE}" \
@@ -111,6 +127,9 @@ jobs:
             --from-literal=SERPAPI_API_KEY="${SERPAPI_API_KEY}" \
             --from-literal=DUFFEL_ACCESS_TOKEN="${DUFFEL_ACCESS_TOKEN}" \
             --from-literal=LANGGRAPH_POSTGRES_URI="${LANGGRAPH_POSTGRES_URI}" \
+            --from-literal=CHAINLIT_DATABASE_URL="${CHAINLIT_DATABASE_URL}" \
+            --from-literal=CHAINLIT_AUTH_SECRET="${CHAINLIT_AUTH_SECRET}" \
+            --from-literal=CHAINLIT_USERS_JSON="${CHAINLIT_USERS_JSON}" \
             --dry-run=client \
             -o yaml | kubectl apply -f -
 

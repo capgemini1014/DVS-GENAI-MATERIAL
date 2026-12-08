@@ -64,6 +64,12 @@ The database user needs permission to read and write these tables. Chainlit
 associates stored threads with the authenticated user and exposes them in its
 chat history UI.
 
+For EKS deployments, configure these GitHub Actions repository secrets:
+`CHAINLIT_DATABASE_URL` (PostgreSQL URL using `postgresql+asyncpg://`),
+`CHAINLIT_AUTH_SECRET` (long random secret), and `CHAINLIT_USERS_JSON` (the
+username-to-password-hash JSON object described above). The deploy workflow
+uses them to populate the `travel-agent-secrets` Kubernetes Secret.
+
 The LangGraph backend separately persists travel workflow state. For state to
 survive backend restarts, configure the backend with
 `CHECKPOINTER_TYPE=postgres` and `LANGGRAPH_POSTGRES_URI` pointing at a
