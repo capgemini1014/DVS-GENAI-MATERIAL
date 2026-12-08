@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -6,6 +8,7 @@ import sys
 
 import chainlit as cl
 import httpx
+from chainlit.data.sql_alchemy import SQLAlchemyDataLayer
 from langchain_openai import ChatOpenAI
 
 
@@ -19,6 +22,58 @@ logger = logging.getLogger("TRAVEL_UI")
 LLM_AGENT_URL = os.environ.get("LLM_AGENT_URL", "http://localhost:8000/chat")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini")
+CHAINLIT_DATABASE_URL = os.environ.get("CHAINLIT_DATABASE_URL")
+CHAINLIT_USERS_JSON = os.environ.get("CHAINLIT_USERS_JSON", "{}")
+
+try:
+    AUTH_USERS = json.loads(CHAINLIT_USERS_JSON)
+except json.JSONDecodeError as exc:
+    raise RuntimeError("CHAINLIT_USERS_JSON must contain a JSON object of user password hashes") from exc
+
+if not isinstance(AUTH_USERS, dict):
+    raise RuntimeError("CHAINLIT_USERS_JSON must contain a JSON object of user password hashes")
+
+
+@cl.data_layer
+def get_data_layer():
+    if not CHAINLIT_DATABASE_URL:
+        raise RuntimeError("CHAINLIT_DATABASE_URL is required for persistent chat history")
+    return SQLAlchemyDataLayer(conninfo=CHAINLIT_DATABASE_URL)
+
+
+@cl.password_auth_callback
+def auth_callback(username: str, password: str):
+    password_record = AUTH_USERS.get(username.strip().lower())
+    if not isinstance(password_record, str):
+        return None
+
+    try:
+        scheme, iterations, salt_hex, expected_hash = password_record.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return None
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(expected_hash)
+        actual = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt,
+            int(iterations),
+            dklen=len(expected),
+        )
+    except (ValueError, TypeError):
+        logger.error("Invalid password hash configuration for user %s", username)
+        return None
+
+    if not hmac.compare_digest(actual, expected):
+        return None
+    return cl.User(identifier=username.strip().lower())
+
+
+def _thread_id() -> str:
+    thread_id = cl.user_session.get("id")
+    if not thread_id:
+        raise RuntimeError("No active Chainlit conversation is available")
+    return str(thread_id)
 
 
 def _llm():
@@ -97,7 +152,10 @@ def _new_travel_data():
 
 @cl.on_chat_start
 async def start():
-    cl.user_session.set("thread_id", cl.user_session.get("id"))
+    if not cl.user_session.get("user"):
+        raise RuntimeError("Sign in before starting a travel conversation")
+    cl.user_session.set("thread_id", _thread_id())
+    cl.user_session.set("travel_data", _new_travel_data())
     cl.user_session.set("activities_shown", False)
     cl.user_session.set("notes_shown", False)
     await cl.Message(
@@ -106,6 +164,29 @@ async def start():
             "Share your source city, destination, travel date, and total budget."
         )
     ).send()
+
+
+@cl.on_chat_resume
+async def resume_chat(_thread):
+    if not cl.user_session.get("user"):
+        raise RuntimeError("Sign in before resuming a travel conversation")
+
+    thread_id = _thread_id()
+    cl.user_session.set("thread_id", thread_id)
+    cl.user_session.set("activities_shown", False)
+    cl.user_session.set("notes_shown", False)
+
+    state = await call_agent({"thread_id": thread_id, "action": "get_session"})
+    has_started_trip = bool(state.get("flight_options") or state.get("is_booked"))
+    if has_started_trip:
+        cl.user_session.set("travel_data", None)
+        return
+
+    travel_data = _new_travel_data()
+    for key in ("origin", "destination", "travel_date_input", "total_budget"):
+        if state.get(key) is not None:
+            travel_data[key] = state[key]
+    cl.user_session.set("travel_data", travel_data)
 
 
 @cl.on_message
@@ -122,7 +203,7 @@ async def handle_message(message: cl.Message):
         try:
             res_data = await call_agent(
                 {
-                    "thread_id": cl.user_session.get("thread_id"),
+                    "thread_id": _thread_id(),
                     "reference": reference,
                     "action": "retrieve",
                 }
@@ -132,9 +213,12 @@ async def handle_message(message: cl.Message):
             await cl.Message(content=f"Could not find `{reference}`. {exc}").send()
         return
 
-    thread_id = cl.user_session.get("thread_id")
+    thread_id = _thread_id()
 
-    if user_input.replace(".", "", 1).isdigit():
+    is_budget_only = user_input.replace(".", "", 1).isdigit()
+    current_data = cl.user_session.get("travel_data")
+
+    if is_budget_only and not current_data:
         try:
             res_data = await call_agent(
                 {
@@ -148,8 +232,12 @@ async def handle_message(message: cl.Message):
             await cl.Message(content=f"Could not update budget: {exc}").send()
         return
 
-    current_data = cl.user_session.get("travel_data") or _new_travel_data()
-    new_details = await parse_user_request(user_input)
+    current_data = current_data or _new_travel_data()
+    new_details = (
+        {"total_budget": float(user_input)}
+        if is_budget_only
+        else await parse_user_request(user_input)
+    )
 
     if new_details:
         for key in ["origin", "destination", "travel_date_input"]:
@@ -159,6 +247,17 @@ async def handle_message(message: cl.Message):
             current_data["total_budget"] = float(new_details["total_budget"])
 
     cl.user_session.set("travel_data", current_data)
+    try:
+        await call_agent(
+            {
+                "thread_id": thread_id,
+                "action": "save_draft",
+                "data": current_data,
+            }
+        )
+    except Exception as exc:
+        await cl.Message(content=f"Could not save travel details: {exc}").send()
+        return
 
     missing = []
     if current_data["origin"] == "unknown":
@@ -174,7 +273,6 @@ async def handle_message(message: cl.Message):
         await cl.Message(content=f"Got it. I still need: **{', '.join(missing)}**.").send()
         return
 
-    cl.user_session.set("travel_data", None)
     await cl.Message(
         content=(
             f"Searching live options for **{current_data['origin']} -> {current_data['destination']}** "
@@ -184,6 +282,7 @@ async def handle_message(message: cl.Message):
 
     try:
         res_data = await call_agent({"thread_id": thread_id, "action": "start", "data": current_data})
+        cl.user_session.set("travel_data", None)
         await process_agent_response(res_data)
     except Exception as exc:
         await cl.Message(content=f"Agent error: {exc}").send()
@@ -291,7 +390,7 @@ async def on_flight(action: cl.Action):
         price = float(action.payload["price"])
         res = await call_agent(
             {
-                "thread_id": cl.user_session.get("thread_id"),
+                "thread_id": _thread_id(),
                 "action": "select_prices",
                 "data": {
                     "selected_flight_price": price,
@@ -311,7 +410,7 @@ async def on_hotel(action: cl.Action):
         await cl.Message(content=f"Hotel selected: **{action.payload.get('name')}** (${price:.2f}).").send()
         res = await call_agent(
             {
-                "thread_id": cl.user_session.get("thread_id"),
+                "thread_id": _thread_id(),
                 "action": "select_prices",
                 "data": {
                     "selected_hotel_price": price,
@@ -328,7 +427,7 @@ async def on_hotel(action: cl.Action):
 async def on_skip_hotel(action: cl.Action):
     try:
         await cl.Message(content="Hotel skipped. I will continue with the flight-only itinerary.").send()
-        res = await call_agent({"thread_id": cl.user_session.get("thread_id"), "action": "skip_hotel"})
+        res = await call_agent({"thread_id": _thread_id(), "action": "skip_hotel"})
         await process_agent_response(res)
     except Exception as exc:
         await cl.Message(content=f"Could not skip hotel: {exc}").send()
@@ -337,7 +436,7 @@ async def on_skip_hotel(action: cl.Action):
 @cl.action_callback("confirm_booking")
 async def on_confirm(action: cl.Action):
     try:
-        res = await call_agent({"thread_id": cl.user_session.get("thread_id"), "action": "confirm_booking"})
+        res = await call_agent({"thread_id": _thread_id(), "action": "confirm_booking"})
         await process_agent_response(res)
     except Exception as exc:
         await cl.Message(content=f"Could not confirm booking: {exc}").send()
@@ -347,7 +446,7 @@ async def on_confirm(action: cl.Action):
 async def on_show_spots(action: cl.Action):
     cl.user_session.set("activities_shown", True)
     try:
-        res_data = await call_agent({"thread_id": cl.user_session.get("thread_id"), "action": "retrieve"})
+        res_data = await call_agent({"thread_id": _thread_id(), "action": "retrieve"})
         for activity in res_data.get("activities", [])[:5]:
             image = [cl.Image(url=activity["thumbnail"], display="inline")] if activity.get("thumbnail") else []
             link = f"\n{activity['link']}" if activity.get("link") else ""

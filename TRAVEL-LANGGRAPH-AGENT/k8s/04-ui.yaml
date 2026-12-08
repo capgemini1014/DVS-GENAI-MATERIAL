@@ -42,6 +42,21 @@ spec:
                 configMapKeyRef:
                   name: travel-agent-config
                   key: LLM_AGENT_URL
+            - name: CHAINLIT_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: travel-agent-secrets
+                  key: CHAINLIT_DATABASE_URL
+            - name: CHAINLIT_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: travel-agent-secrets
+                  key: CHAINLIT_AUTH_SECRET
+            - name: CHAINLIT_USERS_JSON
+              valueFrom:
+                secretKeyRef:
+                  name: travel-agent-secrets
+                  key: CHAINLIT_USERS_JSON
           # readinessProbe:
           #   httpGet:
           #     path: /

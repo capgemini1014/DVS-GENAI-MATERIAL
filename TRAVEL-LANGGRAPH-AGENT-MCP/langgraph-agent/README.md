@@ -71,6 +71,11 @@ The MCP server calls:
 POST /chat
 ```
 
+Every `/chat` request must include a `thread_id`. The Chainlit UI uses its
+authenticated conversation ID for this field and uses the `save_draft` and
+`get_session` actions to persist and restore incomplete trip details. Workflow
+state survives backend restarts only when the Postgres checkpointer is enabled.
+
 ## Docker Build
 
 ```bash

@@ -108,13 +108,29 @@ def _run_budget_and_activities(thread_id: str) -> dict:
 
 @app.post("/chat")
 async def chat(payload: dict = Body(...)):
-    thread_id = payload.get("thread_id") or "session_1"
+    thread_id = payload.get("thread_id")
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        raise HTTPException(status_code=400, detail="thread_id is required")
     action = payload.get("action")
     data = payload.get("data") or {}
     config = _config(thread_id)
 
     try:
-        if action == "start":
+        if action == "get_session":
+            pass
+
+        elif action == "save_draft":
+            if not isinstance(data, dict):
+                raise HTTPException(status_code=400, detail="Draft data must be an object")
+            allowed_fields = {"origin", "destination", "travel_date_input", "total_budget"}
+            draft = {key: value for key, value in data.items() if key in allowed_fields}
+            if not draft:
+                raise HTTPException(status_code=400, detail="Draft contains no supported travel details")
+            if draft.get("total_budget") is not None:
+                draft["total_budget"] = float(draft["total_budget"])
+            _merge_state(thread_id, draft)
+
+        elif action == "start":
             required = ["origin", "destination", "travel_date_input", "total_budget"]
             missing = [field for field in required if data.get(field) in (None, "", "unknown")]
             if missing:
